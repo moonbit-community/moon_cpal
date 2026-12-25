@@ -89,7 +89,7 @@ fn has_prefix(s : String, p : String) -> Bool {
   }
   let mut i = 0
   while i < p.length() {
-    if s.code_unit_at(i) != p.code_unit_at(i) {
+    if s[i] != p[i] {
       return false
     }
     i = i + 1

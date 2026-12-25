@@ -69,7 +69,7 @@ pub fn utf8_bytes_to_string(bytes : Bytes, length : Int32) -> String {
 pub fn string_to_ascii_bytes(s : String) -> Bytes {
   Bytes::makei(s.length(), fn(i) {
     // For ASCII-only identifiers, code units equal chars.
-    let cu = s.code_unit_at(i).to_int()
+    let cu = s[i].to_int()
     if 0 <= cu && cu < 128 {
       cu.to_byte()
     } else {
