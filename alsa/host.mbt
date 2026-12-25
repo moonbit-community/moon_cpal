@@ -202,9 +202,9 @@ fn unescape(s : String) -> String {
   let sb = StringBuilder()
   let mut i = 0
   while i < s.length() {
-    let cu = s.code_unit_at(i).to_int()
+    let cu = s[i].to_int()
     if cu == 92 && i + 1 < s.length() {
-      let n = s.code_unit_at(i + 1).to_int()
+      let n = s[i + 1].to_int()
       if n == 110 {
         sb.write_char((10 : Int32).unsafe_to_char())
         i = i + 2

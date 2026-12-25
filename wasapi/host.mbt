@@ -96,7 +96,7 @@ pub fn Device::name(_self : Device) -> String {
 ///|
 fn wasapi_ascii_upper(s : String) -> String {
   let b = Bytes::makei(s.length(), fn(i) {
-    let cu = s.code_unit_at(i).to_int()
+    let cu = s[i].to_int()
     if cu >= 97 && cu <= 122 { // a-z
       (cu - 32).to_byte()
     } else {
