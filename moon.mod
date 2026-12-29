@@ -15,5 +15,5 @@ description = "A MoonBit port (subset) of RustAudio/cpal."
 preferred_target = "native"
 
 options(
-  "--moonbit-unstable-prebuild": "build.js",
+  "--moonbit-unstable-prebuild": "build.mbtx",
 )

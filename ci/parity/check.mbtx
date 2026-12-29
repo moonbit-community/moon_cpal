@@ -1,0 +1,567 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+#derive(FromJson)
+struct RawBuffer {
+  kind : String
+  min_frames : Double
+  max_frames : Double
+}
+
+///|
+#derive(FromJson)
+struct RawConfig {
+  channels : Double
+  sample_rate : Double
+  sample_format : String
+  buffer : RawBuffer
+}
+
+///|
+#derive(FromJson)
+struct RawConfigRange {
+  channels : Double
+  min_sample_rate : Double
+  max_sample_rate : Double
+  sample_format : String
+  buffer : RawBuffer
+}
+
+///|
+#derive(FromJson)
+struct RawBuild {
+  raw_ok : Bool
+  has_typed_probe : Bool
+  typed_kind : String
+  typed_ok : Bool
+}
+
+///|
+#derive(FromJson)
+struct RawDevice {
+  id_ok : Bool
+  id : String
+  name_ok : Bool
+  name : String
+  supports_input : Bool
+  supports_output : Bool
+  has_default_input_config : Bool
+  default_input_config : RawConfig
+  has_default_output_config : Bool
+  default_output_config : RawConfig
+  supported_input_configs_ok : Bool
+  supported_input_configs : Array[RawConfigRange]
+  supported_output_configs_ok : Bool
+  supported_output_configs : Array[RawConfigRange]
+}
+
+///|
+#derive(FromJson)
+struct RawHost {
+  id : String
+  devices_ok : Bool
+  devices : Array[RawDevice]
+  has_default_input_device : Bool
+  default_input_device_id_ok : Bool
+  default_input_device_id : String
+  has_default_input_build_probe : Bool
+  default_input_build : RawBuild
+  has_default_output_device : Bool
+  default_output_device_id_ok : Bool
+  default_output_device_id : String
+  has_default_output_build_probe : Bool
+  default_output_build : RawBuild
+}
+
+///|
+#derive(FromJson)
+struct RawSnapshot {
+  all_hosts : Array[String]
+  available_hosts : Array[String]
+  default_host : String
+  hosts : Array[RawHost]
+}
+
+///|
+async fn find_repo_root() -> @path.Path {
+  let start = @path.Path(@env.current_dir().unwrap_or(".")).resolve()
+  let mut dir = start
+  while true {
+    if @fs.exists((dir / "UPSTREAM.md").to_string()) {
+      return dir
+    }
+    let parent = dir.dirname()
+    if parent == dir {
+      fail("failed to locate UPSTREAM.md from \{start}")
+    }
+    dir = parent
+  }
+  start
+}
+
+///|
+fn is_repo_char(c : Char) -> Bool {
+  (c >= 'A' && c <= 'Z') ||
+  (c >= 'a' && c <= 'z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_' ||
+  c == '.' ||
+  c == '-'
+}
+
+///|
+fn is_lower_hex(c : Char) -> Bool {
+  (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+///|
+fn extract_repo(rest : StringView) -> String? {
+  let trimmed = rest.trim_start()
+  let owner = StringBuilder()
+  let repo = StringBuilder()
+  let mut seen_slash = false
+  for c in trimmed {
+    if !seen_slash {
+      if c == '/' {
+        if owner.is_empty() {
+          return None
+        }
+        seen_slash = true
+      } else if is_repo_char(c) {
+        owner.write_char(c)
+      } else {
+        break
+      }
+    } else if is_repo_char(c) {
+      repo.write_char(c)
+    } else {
+      break
+    }
+  }
+  if seen_slash && !owner.is_empty() && !repo.is_empty() {
+    Some("\{owner.to_string()}/\{repo.to_string()}")
+  } else {
+    None
+  }
+}
+
+///|
+fn extract_commit(rest : StringView) -> String? {
+  match rest.split_once(": `") {
+    None => None
+    Some((_, after)) =>
+      match after.split_once("`") {
+        None => None
+        Some((sha, _)) => {
+          let s = sha.to_owned()
+          if s.length() != 40 {
+            return None
+          }
+          for c in s {
+            if !is_lower_hex(c) {
+              return None
+            }
+          }
+          Some(s)
+        }
+      }
+  }
+}
+
+///|
+async fn load_upstream_reference(upstream_doc : String) -> (String, String) {
+  let text = @fs.read_text(upstream_doc)
+  let mut repo : String? = None
+  let mut commit : String? = None
+  for line in text.split("\n") {
+    if repo is None {
+      if line.split_once("Upstream repo:") is Some((_, rest)) {
+        repo = extract_repo(rest)
+      }
+    }
+    if commit is None {
+      if line.split_once("Pinned commit ") is Some((_, rest)) {
+        commit = extract_commit(rest)
+      }
+    }
+  }
+  match (repo, commit) {
+    (Some(r), Some(c)) => (r, c)
+    _ => fail("failed to parse upstream reference from \{upstream_doc}")
+  }
+}
+
+///|
+async fn run_checked(
+  root : @path.Path,
+  name : String,
+  command : String,
+  args : Array[String],
+) -> String {
+  let cargo_target_dir = (root / "_build" / "cargo" / "cpal_reference_probe").to_string()
+  let result = @process.run(
+    command,
+    args,
+    cwd=root.to_string(),
+    extra_env={ "CARGO_TARGET_DIR": cargo_target_dir },
+    stdout=Collect,
+    stderr=Collect,
+    accepted_exit_code=_ => true,
+  )
+  let stdout = result.stdout_text()
+  let stderr = result.stderr_text()
+  if result.exit_code != 0 {
+    fail(
+      "\{name} failed with exit code \{result.exit_code}\nstdout:\n\{stdout}\nstderr:\n\{stderr}",
+    )
+  }
+  stdout.trim().to_owned()
+}
+
+///|
+async fn ensure_reference_checkout(
+  root : @path.Path,
+  upstream_doc : String,
+) -> Unit {
+  let (repo, commit) = load_upstream_reference(upstream_doc)
+  let reference_dir = root / "cpal-reference"
+  let reference_dir_str = reference_dir.to_string()
+  let cargo_manifest = (reference_dir / "Cargo.toml").to_string()
+  if @fs.exists(cargo_manifest) {
+    let head = run_checked(root, "cpal-reference rev-parse", "git", [
+      "-C", reference_dir_str, "rev-parse", "HEAD",
+    ])
+    if head == commit {
+      return
+    }
+  }
+  if !@fs.exists(reference_dir_str) {
+    ignore(
+      run_checked(root, "clone cpal-reference", "git", [
+        "clone",
+        "--filter=blob:none",
+        "--no-checkout",
+        "https://github.com/\{repo}.git",
+        reference_dir_str,
+      ]),
+    )
+  } else if !@fs.exists((reference_dir / ".git").to_string()) {
+    fail("\{reference_dir_str} exists but is not a git checkout")
+  }
+  ignore(
+    run_checked(root, "fetch cpal-reference commit", "git", [
+      "-C", reference_dir_str, "fetch", "--depth", "1", "origin", commit,
+    ]),
+  )
+  ignore(
+    run_checked(root, "checkout cpal-reference commit", "git", [
+      "-C", reference_dir_str, "checkout", "--detach", commit,
+    ]),
+  )
+}
+
+///|
+async fn is_linux() -> Bool {
+  if @env.get_env_var("MOON_HOST_OS") is Some(os) && os != "" {
+    return os == "linux"
+  }
+  if @path.sep == '\\' {
+    return false
+  }
+  let res = @process.run("uname", ["-s"], stdout=Collect, stderr=Discard, accepted_exit_code=_ => {
+    true
+  })
+  res.exit_code == 0 && res.stdout_text().trim() == "Linux"
+}
+
+///|
+fn sort_strings(xs : Array[String]) -> Array[String] {
+  let out = xs.copy()
+  out.sort()
+  out
+}
+
+///|
+fn clamp_moon_int(value : Double) -> Int32 {
+  if value >= 2147483647.0 {
+    0x7fffffff
+  } else {
+    value.to_int()
+  }
+}
+
+///|
+fn project_buffer(buffer : RawBuffer) -> Json {
+  {
+    "kind": buffer.kind,
+    "min_frames": clamp_moon_int(buffer.min_frames),
+    "max_frames": clamp_moon_int(buffer.max_frames),
+  }
+}
+
+///|
+fn project_config(config : RawConfig) -> Json {
+  {
+    "channels": clamp_moon_int(config.channels),
+    "sample_rate": clamp_moon_int(config.sample_rate),
+    "sample_format": config.sample_format,
+    "buffer": project_buffer(config.buffer),
+  }
+}
+
+///|
+fn project_range(range : RawConfigRange) -> Json {
+  {
+    "channels": clamp_moon_int(range.channels),
+    "min_sample_rate": clamp_moon_int(range.min_sample_rate),
+    "max_sample_rate": clamp_moon_int(range.max_sample_rate),
+    "sample_format": range.sample_format,
+    "buffer": project_buffer(range.buffer),
+  }
+}
+
+///|
+fn project_build(build : RawBuild) -> Json {
+  {
+    "raw_ok": build.raw_ok,
+    "has_typed_probe": build.has_typed_probe,
+    "typed_kind": build.typed_kind,
+    "typed_ok": build.typed_ok,
+  }
+}
+
+///|
+fn sort_ranges(ranges : Array[RawConfigRange]) -> Array[Json] {
+  let keyed : Array[(String, Json)] = ranges.map(r => {
+    let j = project_range(r)
+    (j.stringify(), j)
+  })
+  keyed.sort_by((a, b) => a.0.compare(b.0))
+  keyed.map(pair => pair.1)
+}
+
+///|
+fn project_device(device : RawDevice) -> Json {
+  {
+    "id_ok": device.id_ok,
+    "id": device.id,
+    "name_ok": device.name_ok,
+    "name": device.name,
+    "supports_input": device.supports_input,
+    "supports_output": device.supports_output,
+    "has_default_input_config": device.has_default_input_config,
+    "default_input_config": project_config(device.default_input_config),
+    "has_default_output_config": device.has_default_output_config,
+    "default_output_config": project_config(device.default_output_config),
+    "supported_input_configs_ok": device.supported_input_configs_ok,
+    "supported_input_configs": sort_ranges(device.supported_input_configs),
+    "supported_output_configs_ok": device.supported_output_configs_ok,
+    "supported_output_configs": sort_ranges(device.supported_output_configs),
+  }
+}
+
+///|
+fn sort_devices(devices : Array[RawDevice]) -> Array[Json] {
+  let keyed : Array[(String, Json)] = devices.map(d => {
+    let flag = if d.id_ok { "1" } else { "0" }
+    ("\{flag}:\{d.id}", project_device(d))
+  })
+  keyed.sort_by((a, b) => a.0.compare(b.0))
+  keyed.map(pair => pair.1)
+}
+
+///|
+fn project_default_device(
+  devices : Array[RawDevice],
+  has_default : Bool,
+  id_ok : Bool,
+  id : String,
+) -> Json {
+  if !has_default {
+    return { "present": false }
+  }
+  let listed = devices.any(d => d.id_ok == id_ok && d.id == id)
+  { "present": true, "id_ok": id_ok, "id": id, "listed": listed }
+}
+
+///|
+fn sort_hosts(hosts : Array[RawHost]) -> Array[Json] {
+  let keyed : Array[(String, Json)] = hosts.map(host => {
+    let projected : Json = {
+      "id": host.id,
+      "devices_ok": host.devices_ok,
+      "default_input_device": project_default_device(
+        host.devices,
+        host.has_default_input_device,
+        host.default_input_device_id_ok,
+        host.default_input_device_id,
+      ),
+      "has_default_input_build_probe": host.has_default_input_build_probe,
+      "default_input_build": project_build(host.default_input_build),
+      "default_output_device": project_default_device(
+        host.devices,
+        host.has_default_output_device,
+        host.default_output_device_id_ok,
+        host.default_output_device_id,
+      ),
+      "has_default_output_build_probe": host.has_default_output_build_probe,
+      "default_output_build": project_build(host.default_output_build),
+      "devices": sort_devices(host.devices),
+    }
+    (host.id, projected)
+  })
+  keyed.sort_by((a, b) => a.0.compare(b.0))
+  keyed.map(pair => pair.1)
+}
+
+///|
+fn project_snapshot(raw : Json) -> Json raise {
+  let snapshot : RawSnapshot = @json.from_json(raw)
+  {
+    "all_hosts": sort_strings(snapshot.all_hosts),
+    "available_hosts": sort_strings(snapshot.available_hosts),
+    "default_host": snapshot.default_host,
+    "hosts": sort_hosts(snapshot.hosts),
+  }
+}
+
+///|
+fn json_type(value : Json) -> String {
+  match value {
+    Null => "null"
+    True | False => "boolean"
+    Number(_, ..) => "number"
+    String(_) => "string"
+    Array(_) => "array"
+    Object(_) => "object"
+  }
+}
+
+///|
+fn diff_json(
+  a : Json,
+  b : Json,
+  current_path : String,
+  out : Array[String],
+) -> Unit {
+  let ta = json_type(a)
+  let tb = json_type(b)
+  if ta != tb {
+    out.push("\{current_path}: type mismatch (\{ta} vs \{tb})")
+    return
+  }
+  match (a, b) {
+    (Array(xs), Array(ys)) => {
+      if xs.length() != ys.length() {
+        out.push(
+          "\{current_path}: length mismatch (\{xs.length()} vs \{ys.length()})",
+        )
+      }
+      let n = if xs.length() < ys.length() { xs.length() } else { ys.length() }
+      for i = 0; i < n; i = i + 1 {
+        diff_json(xs[i], ys[i], "\{current_path}[\{i}]", out)
+      }
+    }
+    (Object(ma), Object(mb)) => {
+      let key_set : Map[String, Bool] = Map([])
+      for k, _ in ma {
+        key_set[k] = true
+      }
+      for k, _ in mb {
+        key_set[k] = true
+      }
+      let keys = key_set.keys().collect()
+      keys.sort()
+      for key in keys {
+        match (ma.get(key), mb.get(key)) {
+          (None, Some(_)) =>
+            out.push("\{current_path}.\{key}: missing in rust snapshot")
+          (Some(_), None) =>
+            out.push("\{current_path}.\{key}: missing in moon snapshot")
+          (Some(va), Some(vb)) =>
+            diff_json(va, vb, "\{current_path}.\{key}", out)
+          (None, None) => ()
+        }
+      }
+    }
+    _ =>
+      if a != b {
+        out.push("\{current_path}: \{a.stringify()} != \{b.stringify()}")
+      }
+  }
+}
+
+///|
+async fn write_artifacts(
+  out_dir : @path.Path,
+  rust_raw : Json,
+  moon_raw : Json,
+  rust_projected : Json,
+  moon_projected : Json,
+) -> Unit {
+  @fs.mkdir(out_dir.to_string(), recursive=true, allow_existing=true)
+  @fs.write_text(
+    (out_dir / "cpal_reference_probe.json").to_string(),
+    rust_raw.stringify(indent=2),
+  )
+  @fs.write_text(
+    (out_dir / "moon_cpal_probe.json").to_string(),
+    moon_raw.stringify(indent=2),
+  )
+  @fs.write_text(
+    (out_dir / "cpal_reference_projected.json").to_string(),
+    rust_projected.stringify(indent=2),
+  )
+  @fs.write_text(
+    (out_dir / "moon_cpal_projected.json").to_string(),
+    moon_projected.stringify(indent=2),
+  )
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let out_dir = root / "_build" / "parity"
+  let upstream_doc = (root / "UPSTREAM.md").to_string()
+  ensure_reference_checkout(root, upstream_doc)
+  let cargo_args = [
+    "run", "--quiet", "--locked", "--manifest-path", "ci/cpal_reference_probe/Cargo.toml",
+  ]
+  if is_linux() {
+    cargo_args.push("--features")
+    cargo_args.push("cpal/jack")
+  }
+  let rust_raw = @json.parse(
+    run_checked(root, "cpal-reference probe", "cargo", cargo_args),
+  )
+  let moon_raw = @json.parse(
+    run_checked(root, "moon_cpal probe", "moon", [
+      "run", "--target", "native", "cmd/parity_probe",
+    ]),
+  )
+  let rust_projected = project_snapshot(rust_raw)
+  let moon_projected = project_snapshot(moon_raw)
+  write_artifacts(out_dir, rust_raw, moon_raw, rust_projected, moon_projected)
+  let differences : Array[String] = []
+  diff_json(rust_projected, moon_projected, "snapshot", differences)
+  if differences.length() > 0 {
+    let limit = if differences.length() < 40 {
+      differences.length()
+    } else {
+      40
+    }
+    let head = differences[:limit].iter().collect().join("\n")
+    fail(
+      "cpal parity mismatch (\{differences.length()} differences)\n\{head}\nArtifacts: \{out_dir}",
+    )
+  }
+  println("cpal parity check passed")
+}
