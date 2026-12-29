@@ -1,0 +1,117 @@
+----
+import {
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+const MODULE_NAME = "moonbit-community/moon_cpal"
+
+///|
+fn pkg(path : String) -> String {
+  if path.length() == 0 {
+    MODULE_NAME
+  } else {
+    "\{MODULE_NAME}/\{path}"
+  }
+}
+
+///|
+fn link_flags_config(path : String, link_flags : String) -> Json {
+  { "package": pkg(path), "link_flags": link_flags }
+}
+
+///|
+fn link_libs_config(path : String, link_libs : Array[String]) -> Json {
+  { "package": pkg(path), "link_libs": link_libs }
+}
+
+///|
+fn link_flags_and_libs_config(
+  path : String,
+  link_flags : String,
+  link_libs : Array[String],
+) -> Json {
+  { "package": pkg(path), "link_flags": link_flags, "link_libs": link_libs }
+}
+
+///|
+async fn detect_platform() -> String {
+  if @env.get_env_var("MOON_HOST_OS") is Some(os) && os != "" {
+    return os
+  }
+  if @path.sep == '\\' {
+    return "windows"
+  }
+  let res = @process.run("uname", ["-s"], stdout=Collect, stderr=Discard, accepted_exit_code=_ => {
+    true
+  })
+  if res.exit_code == 0 {
+    match res.stdout_text().trim().to_owned() {
+      "Darwin" => "macos"
+      "Linux" => "linux"
+      other => other
+    }
+  } else {
+    "unknown"
+  }
+}
+
+///|
+fn main {
+  let platform = detect_platform()
+  let link_configs : Array[Json] = []
+  match platform {
+    "macos" | "darwin" => {
+      let framework_flags = "-framework CoreAudio -framework CoreFoundation -framework AudioToolbox"
+      for
+        path in [
+          "macos", "platform", "spec", "traits", "cmd/enumerate", "cmd/parity_probe",
+          "cmd/macos_smoke", "cmd/macos_stream_smoke",
+        ] {
+        link_configs.push(link_flags_config(path, framework_flags))
+      }
+    }
+    "linux" => {
+      link_configs.push(
+        link_flags_and_libs_config("alsa", "-pthread", ["asound"]),
+      )
+      link_configs.push(
+        link_flags_and_libs_config("jack", "-pthread", ["jack"]),
+      )
+      link_configs.push(link_flags_config("internal/test_host", "-pthread"))
+      for
+        path in [
+          "platform", "spec", "traits", "cmd/enumerate", "cmd/parity_probe",
+        ] {
+        link_configs.push(
+          link_flags_and_libs_config(path, "-pthread", ["asound", "jack"]),
+        )
+      }
+      link_configs.push(
+        link_flags_and_libs_config("cmd/alsa_stream_smoke", "-pthread", [
+          "asound",
+        ]),
+      )
+      link_configs.push(
+        link_flags_and_libs_config("cmd/jack_stream_smoke", "-pthread", ["jack"]),
+      )
+    }
+    "windows" | "win32" => {
+      let win_libs = ["ole32", "uuid", "mmdevapi", "avrt"]
+      for
+        path in [
+          "wasapi", "platform", "spec", "traits", "cmd/enumerate", "cmd/parity_probe",
+          "cmd/wasapi_stream_smoke",
+        ] {
+        link_configs.push(link_libs_config(path, win_libs))
+      }
+    }
+    _ => fail("Unsupported platform for moon_cpal prebuild: \{platform}")
+  }
+  let output : Json = { "link_configs": link_configs }
+  println(output.stringify())
+}
